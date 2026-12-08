@@ -36,6 +36,44 @@ _C = {
     "Y": "\033[33m", "RD": "\033[31m", "C": "\033[36m",
 }
 
+# ── GitHub download fallbacks (shared/pr0t31n_netfallback.py) ────────────────
+# raw.githubusercontent.com and the release-asset CDN go down (or trickle at
+# ~15 KB/s) independently of github.com.  _gh_preflight() checks them once at
+# startup; _gh_fetch() routes a download through local clones, jsDelivr, the
+# GitHub contents API and configured mirrors when they are down.  Degrades to
+# plain urllib if the Shared repo is not installed.
+def _netfb():
+    for _d in (str(Path(__file__).resolve().parent.parent / "shared"),
+               "/opt/pr0t31n/shared"):
+        if os.path.isdir(_d) and _d not in sys.path:
+            sys.path.insert(0, _d)
+    try:
+        import pr0t31n_netfallback
+        return pr0t31n_netfallback
+    except Exception:
+        return None
+
+
+def _gh_preflight() -> None:
+    _nf = _netfb()
+    if _nf is not None:
+        _nf.preflight()
+
+
+def _gh_fetch(url: str, dest, timeout: int = 120) -> bool:
+    """Download *url* to *dest* with GitHub fallbacks.  True on success."""
+    _nf = _netfb()
+    if _nf is not None:
+        return _nf.fetch(url, str(dest), timeout=timeout)
+    try:
+        import urllib.request as _ur
+        with _ur.urlopen(url, timeout=timeout) as _r, open(str(dest), "wb") as _f:
+            shutil.copyfileobj(_r, _f)
+        return True
+    except Exception:
+        return False
+
+
 def _p(tag, colour, msg):
     print(f"  {colour}[{tag}]{_C['R']} {msg}")
 
@@ -392,9 +430,10 @@ def install_chisel(dry_run=False):
         with tempfile.NamedTemporaryFile(suffix=".gz", delete=False) as tmp:
             tmp_path = Path(tmp.name)
 
-        req = urllib.request.Request(url, headers={"User-Agent": "LandNav-Installer"})
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            tmp_path.write_bytes(resp.read())
+        # Release assets live on *.githubusercontent.com — _gh_fetch retries
+        # slow/dead CDN connections and tries configured mirrors.
+        if not _gh_fetch(url, tmp_path):
+            raise RuntimeError("release download failed from all sources")
 
         # Decompress .gz → binary
         with gzip.open(tmp_path, "rb") as gz_in:
@@ -410,12 +449,24 @@ def install_chisel(dry_run=False):
         info(f"chisel installed: {dest} ({ver})")
 
     except Exception as e:
-        error(f"Failed to download chisel: {e}")
-        note("Install manually: go install github.com/jpillora/chisel@latest")
-        warn("  Or download from https://github.com/jpillora/chisel/releases")
         # Clean up partial download
         if tmp_path.exists():
             tmp_path.unlink(missing_ok=True)
+        warn(f"Failed to download chisel release: {e}")
+        # Fallback that avoids githubusercontent.com: build via proxy.golang.org
+        go = shutil.which("go") or ("/usr/local/go/bin/go"
+                                    if Path("/usr/local/go/bin/go").exists() else None)
+        if go:
+            info(f"Trying go install github.com/jpillora/chisel@v{CHISEL_VERSION} …")
+            env = {**os.environ, "GOBIN": str(dest.parent)}
+            r = subprocess.run([go, "install", f"github.com/jpillora/chisel@v{CHISEL_VERSION}"],
+                               env=env, check=False, timeout=900)
+            if r.returncode == 0 and dest.exists():
+                info(f"chisel installed via go install: {dest}")
+                return
+        error("Failed to install chisel")
+        note("Install manually: go install github.com/jpillora/chisel@latest")
+        warn("  Or download from https://github.com/jpillora/chisel/releases")
 
 # ── Phase: SSH Tunnel Keys ─────────────────────────────────────
 
@@ -756,6 +807,7 @@ def _check_prereqs():
 
 
 def main():
+    _gh_preflight()
     if sys.version_info < MIN_PYTHON:
         error(f"Python {'.'.join(map(str, MIN_PYTHON))}+ required "
               f"(found {sys.version_info.major}.{sys.version_info.minor})")
